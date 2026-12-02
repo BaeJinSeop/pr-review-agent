@@ -123,10 +123,16 @@ export class GitHub {
         /* not json */
       }
       // GitHub answers 404 for repos the token cannot see; with a fine-grained PAT that is usually another owner.
+      // 403 "Resource not accessible": the token sees the repo but lacks the permission, e.g. a fine-grained PAT
+      // reads any public repo but can only write to its Resource owner's repos, so posting the review fails.
       const hint =
         res.status === 404 && this.token.startsWith("github_pat_")
           ? " (Fine-grained PAT은 Resource owner 한 곳의 레포만 접근할 수 있습니다. 여러 owner면 Classic PAT(repo 권한)을 쓰세요)"
-          : "";
+          : res.status === 403 && /not accessible by personal access token/i.test(msg)
+            ? " (토큰에 이 레포 권한이 부족합니다. 이 레포에 Pull requests: Read and write, Contents: Read가 필요합니다." +
+              " Fine-grained PAT은 Resource owner의 레포에만 권한을 줄 수 있어, 다른 owner의 공개 레포는 읽기만 되고 리뷰 게시는 실패합니다." +
+              " 여러 owner면 Classic PAT(repo 권한)을 쓰세요)"
+            : "";
       throw new GitHubError(res.status, `GitHub ${res.status}: ${msg}${hint}`);
     }
     return (await res.json()) as T;
