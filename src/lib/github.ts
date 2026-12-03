@@ -27,7 +27,7 @@ export interface GhCompare {
   files?: GhFile[];
 }
 
-/** A review thread, reduced to its first comment (the one that raised the point). */
+/** A review thread: its first comment (the one that raised the point) and the replies after it. */
 export interface GhThread {
   id: string; // GraphQL node id
   isResolved: boolean;
@@ -36,6 +36,7 @@ export interface GhThread {
   /** null when outdated (the line no longer exists at head). */
   line: number | null;
   body: string;
+  replies: { id: string; author: string; body: string }[];
 }
 
 interface ThreadsPage {
@@ -49,7 +50,7 @@ interface ThreadsPage {
           isOutdated: boolean;
           path: string;
           line: number | null;
-          comments: { nodes: { body: string }[] };
+          comments: { nodes: { id: string; body: string; author: { login: string } | null }[] };
         }[];
       };
     } | null;
@@ -63,7 +64,7 @@ const THREADS_QUERY = `query($owner: String!, $name: String!, $number: Int!, $cu
         pageInfo { hasNextPage endCursor }
         nodes {
           id isResolved isOutdated path line
-          comments(first: 1) { nodes { body } }
+          comments(first: 50) { nodes { id body author { login } } }
         }
       }
     }
@@ -205,9 +206,10 @@ export class GitHub {
       const t = data.repository?.pullRequest?.reviewThreads;
       if (!t) break;
       for (const n of t.nodes) {
-        const first = n.comments.nodes[0];
+        const [first, ...rest] = n.comments.nodes;
         if (!first) continue;
-        out.push({ id: n.id, isResolved: n.isResolved, isOutdated: n.isOutdated, path: n.path, line: n.line, body: first.body });
+        const replies = rest.map((c) => ({ id: c.id, author: c.author?.login ?? "(삭제된 계정)", body: c.body }));
+        out.push({ id: n.id, isResolved: n.isResolved, isOutdated: n.isOutdated, path: n.path, line: n.line, body: first.body, replies });
       }
       if (!t.pageInfo.hasNextPage) break;
       cursor = t.pageInfo.endCursor;
@@ -215,18 +217,37 @@ export class GitHub {
     return out;
   }
 
-  /** Reply in a thread, then mark it resolved. */
-  async replyAndResolve(threadId: string, body: string): Promise<void> {
+  async reply(threadId: string, body: string): Promise<void> {
     await this.graphql(
       `mutation($id: ID!, $body: String!) {
         addPullRequestReviewThreadReply(input: { pullRequestReviewThreadId: $id, body: $body }) { comment { id } }
       }`,
       { id: threadId, body },
     );
+  }
+
+  /** Reply in a thread, then mark it resolved. */
+  async replyAndResolve(threadId: string, body: string): Promise<void> {
+    await this.reply(threadId, body);
     await this.graphql(
       `mutation($id: ID!) { resolveReviewThread(input: { threadId: $id }) { thread { id isResolved } } }`,
       { id: threadId },
     );
+  }
+
+  /** File text at a commit; null when the file is gone there or too big for the contents API (over 1 MB). */
+  async getFileText(repo: string, path: string, ref: string): Promise<string | null> {
+    try {
+      const f = await this.req<{ content?: string; encoding?: string }>(
+        `/repos/${repo}/contents/${path.split("/").map(encodeURIComponent).join("/")}?ref=${ref}`,
+      );
+      if (f.encoding !== "base64" || !f.content) return null;
+      const bytes = Uint8Array.from(atob(f.content.replace(/\n/g, "")), (c) => c.charCodeAt(0));
+      return new TextDecoder().decode(bytes);
+    } catch (e) {
+      if (e instanceof GitHubError && e.status === 404) return null;
+      throw e;
+    }
   }
 
   listReviews(repo: string, number: number) {

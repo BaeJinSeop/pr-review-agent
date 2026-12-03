@@ -20,6 +20,10 @@ const MAX_ATTEMPTS = 3;
 const MAX_PRIOR_IN_PROMPT = 40;
 /** Resolved agent threads shown as "do not raise again" context. */
 const MAX_CLOSED_IN_PROMPT = 20;
+/** Threads with new human replies fact-checked in one Claude call. */
+const MAX_REPLY_THREADS = 20;
+/** Files up to this size go to the reply check whole; bigger ones as windows around the commented lines. */
+const MAX_FILE_CHARS = 40_000;
 
 /** Errors that say nothing about the PR: the same commit can succeed later, and every other PR would fail the same way. */
 function isEnvironmentError(e: unknown): boolean {
@@ -133,6 +137,72 @@ ${body || "(없음)"}${priorSection(open, closed)}
 변경 사항 (라인 번호는 새 파일 기준):
 
 ${files}${skipped}`;
+}
+
+function replySystemPrompt(): string {
+  return `당신은 PR 리뷰 에이전트입니다. 당신이 이전에 단 리뷰 지적에 사람이 답글을 달았습니다.
+각 스레드(R1, R2 ...)의 답글을 현재 코드로 사실 확인하고 submit_reply_checks 도구로 결과를 제출합니다.
+
+판단 기준:
+- resolve: 답글의 설명(지적이 틀렸다, 이 경우엔 해당하지 않는다, 다른 곳에서 처리된다 등)이 현재 코드와 맞을 때.
+  지적을 이해한 뒤 의도적으로 그대로 두기로 한 결정이고 그 근거에 사실 오류가 없을 때.
+  이미 코드가 고쳐져서 문제가 없어졌을 때.
+- 주어진 코드로 확인할 수 없는 주장(다른 파일, 외부 시스템, 운영 정책)은 코드와 모순되지 않으면 작성자를 믿고 resolve합니다.
+- keep: 답글의 설명이 코드와 맞지 않을 때(사실 오류), "나중에 고치겠다"처럼 아직 수정이 필요할 때, 질문일 때.
+- 이미 당신이 반박했는데 사람이 다시 설명했다면, 새 근거가 있는지 보고 그 설명을 더 무겁게 봅니다. 같은 주장을 되풀이하지 않습니다.
+
+reply 작성 (한국어, 정중하고 짧게 1~3문장):
+- resolve면 무엇을 확인했는지 적습니다.
+- keep이고 사실 오류면 코드 근거(파일:라인)를 들어 설명합니다. 질문이면 답합니다.
+- "나중에 고치겠다"처럼 더 할 말이 없으면 빈 문자열로 둡니다.`;
+}
+
+function replyUserPrompt(pr: GhPull, repo: string, threads: Map<string, GhThread>, code: string): string {
+  const quote = (body: string) => body.replace(AGENT_MARKER, "").trim().slice(0, 1500);
+  const list = [...threads]
+    .map(([id, t]) => {
+      const replies = t.replies
+        .map((r) => `- ${isAgentComment(r.body) ? "(에이전트)" : r.author}: ${quote(r.body)}`)
+        .join("\n");
+      return `[${id}] ${where(t)}\n원래 지적: ${quote(t.body)}\n답글:\n${replies}`;
+    })
+    .join("\n\n");
+  return `레포: ${repo}
+PR #${pr.number}: ${pr.title}
+작성자: ${pr.user.login}
+head 커밋: ${short(pr.head.sha)}
+
+스레드:
+
+${list}
+
+현재 코드 (head 기준, 왼쪽은 라인 번호):
+
+${code}`;
+}
+
+/** Current code of the commented files, numbered so the model can cite file:line. */
+async function replyCode(gh: GitHub, repo: string, sha: string, threads: GhThread[]): Promise<string> {
+  const byPath = new Map<string, (number | null)[]>();
+  for (const t of threads) byPath.set(t.path, [...(byPath.get(t.path) ?? []), t.line]);
+  const parts: string[] = [];
+  for (const [path, lines] of byPath) {
+    const text = await gh.getFileText(repo, path, sha);
+    if (text === null) {
+      parts.push(`### ${path}\n(head에 파일이 없거나 너무 커서 가져오지 못함)`);
+      continue;
+    }
+    const all = text.split("\n");
+    const numbered = (from: number, to: number) =>
+      all.slice(from, to).map((l, i) => `${from + i + 1}: ${l}`).join("\n");
+    // Outdated threads have no line at head: show the top of the file.
+    const body =
+      text.length <= MAX_FILE_CHARS
+        ? numbered(0, all.length)
+        : lines.map((l) => numbered(Math.max(0, (l ?? 1) - 81), (l ?? 1) + 80)).join("\n...\n");
+    parts.push(`### ${path}\n\`\`\`\n${body}\n\`\`\``);
+  }
+  return parts.join("\n\n");
 }
 
 /** Every review body this app posts starts with this (also identifies reviews posted by other users' apps). */
@@ -427,6 +497,81 @@ async function reviewPullLocked(repo: string, pr: GhPull, log: LogFn, opts: Revi
   return entry;
 }
 
+/**
+ * Agent threads whose newest comment is a human reply (a rebuttal, a "won't fix", a question): Claude checks the
+ * reply against the current code, then the thread is resolved with a note or answered with evidence and left open.
+ * Runs on every poll, so a reply is handled even when no new commit comes. Off with the autoResolve setting.
+ */
+export async function answerReplies(repo: string, pr: GhPull, log: LogFn): Promise<void> {
+  const settings = await config.settings();
+  const key = prKey(repo, pr.number);
+  if (!settings.autoResolve || inFlight.has(key)) return;
+  inFlight.add(key);
+  try {
+    const { gh, claude } = await clients();
+    const answered = await config.answeredReplies();
+    const pending = (await gh.listReviewThreads(repo, pr.number))
+      .filter((t) => {
+        const last = t.replies[t.replies.length - 1];
+        // The agent's own answer ends the turn: nothing pending until a human writes again.
+        return !t.isResolved && isAgentComment(t.body) && !!last && !isAgentComment(last.body) && answered[t.id] !== last.id;
+      })
+      .slice(0, MAX_REPLY_THREADS);
+    if (pending.length === 0) return;
+
+    const ids = new Map(pending.map((t, i) => [`R${i + 1}`, t]));
+    const code = await replyCode(gh, repo, pr.head.sha, pending);
+    const { checks, usage } = await claude.checkReplies(settings.model, replySystemPrompt(), replyUserPrompt(pr, repo, ids, code));
+    // Marked right after the call: asking again would cost again (and dry-run posts nothing that would end the turn).
+    await config.markAnswered(Object.fromEntries(pending.map((t) => [t.id, t.replies[t.replies.length - 1].id])));
+    const cost = usage.usd === null ? "가격 미상" : `$${usage.usd.toFixed(3)}`;
+    log(`${key} 작성자 답글 ${pending.length}개 확인 (${cost})${settings.dryRun ? " · 드라이런: 답글·resolve 안 함" : ""}`);
+
+    // Kept in history like a review: it costs money, and dry-run results are judged there.
+    const entry: HistoryEntry = {
+      time: new Date().toISOString(),
+      repo,
+      number: pr.number,
+      title: pr.title,
+      url: pr.html_url,
+      sha: pr.head.sha,
+      status: settings.dryRun ? "dry-run" : "posted",
+      commentCount: 0,
+      resolvedCount: 0,
+      summary: "",
+      usage,
+      replyCheck: true,
+    };
+    const lines: string[] = [];
+    for (const c of checks) {
+      const t = ids.get(c.id);
+      if (!t) continue;
+      const resolve = c.verdict === "resolve";
+      const what = resolve ? "답글 설명 확인 → resolve" : c.reply ? "답글 반박, 열어 둠" : "아직 수정 필요, 열어 둠";
+      log(`${key}   ${where(t)} ${what}${c.reply ? `: ${oneLine(c.reply, 200)}` : ""}`);
+      lines.push(`- ${where(t)} ${what}${c.reply ? `\n  ${c.reply}` : ""}`);
+      if (settings.dryRun || (!resolve && !c.reply)) continue;
+      const body = `${resolve ? "✅ 답글 확인: " : ""}${c.reply || "설명이 코드와 맞습니다."}\n\n<sub>commit ${short(pr.head.sha)} 기준 · PR Review Agent</sub>\n\n${AGENT_MARKER}`;
+      try {
+        if (resolve) await gh.replyAndResolve(t.id, body);
+        else await gh.reply(t.id, body);
+        entry.commentCount++;
+        if (resolve) entry.resolvedCount!++;
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        log(`${key}   ${where(t)} 답글 게시 실패: ${msg}`);
+        lines.push(`  (게시 실패: ${msg})`);
+      }
+    }
+    entry.summary = lines.join("\n");
+    await config.addHistory(entry);
+  } catch (e) {
+    log(`${key} 작성자 답글 확인 실패: ${e instanceof Error ? e.message : e}`);
+  } finally {
+    inFlight.delete(key);
+  }
+}
+
 /** Mark all currently open PRs of a repo as seen, so only new pushes get reviewed. */
 export async function markExistingAsSeen(repo: string, log: LogFn): Promise<GhPull[]> {
   const { gh } = await clients();
@@ -491,6 +636,7 @@ export async function runPoll(log: LogFn): Promise<void> {
       }
       counts.push(`${repo.fullName} 열린 PR ${pulls.length}개`);
       const [reviewed, failures] = await Promise.all([config.reviewed(), config.failures()]);
+      const replyTargets: GhPull[] = [];
       for (const pr of pulls) {
         const key = prKey(repo.fullName, pr.number);
         // Log each skip once per commit, so every poll does not repeat the same line.
@@ -503,13 +649,6 @@ export async function runPoll(log: LogFn): Promise<void> {
           skip(`base 브랜치 ${pr.base.ref}가 레포 설정(${repo.baseBranches})에 없음`);
           continue;
         }
-        if (reviewed[key] === pr.head.sha) {
-          skip(
-            `커밋 ${short(pr.head.sha)}은 이미 리뷰했거나 레포를 켤 때 기존 PR로 건너뜀 처리됨. ` +
-              `새 커밋을 푸시하거나 PR URL로 수동 리뷰하세요`,
-          );
-          continue;
-        }
         const why = skipReason(
           { title: pr.title, draft: pr.draft, author: pr.user.login, labels: (pr.labels ?? []).map((l) => l.name) },
           settings.skipLabels,
@@ -517,6 +656,14 @@ export async function runPoll(log: LogFn): Promise<void> {
         );
         if (why) {
           skip(why);
+          continue;
+        }
+        replyTargets.push(pr);
+        if (reviewed[key] === pr.head.sha) {
+          skip(
+            `커밋 ${short(pr.head.sha)}은 이미 리뷰했거나 레포를 켤 때 기존 PR로 건너뜀 처리됨. ` +
+              `새 커밋을 푸시하거나 PR URL로 수동 리뷰하세요`,
+          );
           continue;
         }
         const f = failures[key];
@@ -538,6 +685,12 @@ export async function runPoll(log: LogFn): Promise<void> {
           log("PR 문제가 아닌 오류라 이번 확인을 멈춤 (남은 PR은 다음 확인에서 다시 시도)");
           break polling;
         }
+      }
+      // After the reviews, which may already resolve fixed threads. Also for PRs without a new commit.
+      for (const pr of replyTargets) {
+        const budget = settings.monthlyBudgetUsd;
+        if (budget > 0 && (await config.usageThisMonth()).usd >= budget) break;
+        await answerReplies(repo.fullName, pr, log);
       }
     }
     const detail = ` (${counts.join(", ")})`;

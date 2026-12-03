@@ -56,6 +56,8 @@ export interface HistoryEntry {
   usage?: Usage;
   /** Failed for a reason outside the PR (key, credit, rate limit, outage, network): not counted as a retry. */
   retryable?: boolean;
+  /** A fact-check of human replies on agent threads (answerReplies), not a review. resolvedCount = threads resolved. */
+  replyCheck?: boolean;
 }
 
 export const DEFAULT_GUIDELINES = `- 버그, 보안, 성능, 장애 가능성을 우선 지적하고 스타일 취향은 지적하지 않는다.
@@ -118,6 +120,12 @@ export const config = {
     const r = await config.reviewed();
     for (const k of keys) delete r[k];
     await set("reviewed", r);
+  },
+
+  /** thread id -> id of the last human reply already fact-checked, so it is not sent to Claude again. */
+  answeredReplies: () => get<Record<string, string>>("answeredReplies", {}),
+  async markAnswered(done: Record<string, string>) {
+    await set("answeredReplies", { ...(await config.answeredReplies()), ...done });
   },
 
   /** key -> failed attempts at a given SHA, so a broken PR is not retried forever. */

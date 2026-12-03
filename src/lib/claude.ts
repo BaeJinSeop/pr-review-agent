@@ -74,6 +74,41 @@ const REVIEW_TOOL = {
   },
 };
 
+const REPLY_TOOL = {
+  name: "submit_reply_checks",
+  description: "리뷰 지적에 달린 사람 답글을 현재 코드로 확인한 결과를 제출한다.",
+  input_schema: {
+    type: "object",
+    properties: {
+      checks: {
+        type: "array",
+        items: {
+          type: "object",
+          properties: {
+            id: { type: "string", description: "프롬프트에 주어진 스레드 id (예: R1)" },
+            verdict: {
+              type: "string",
+              enum: ["resolve", "keep"],
+              description: "resolve: 답글 설명이 맞거나 사실 오류 없는 의도적 결정, keep: 사실 오류이거나 아직 수정이 필요함",
+            },
+            reply: { type: "string", description: "스레드에 달 답글 (한국어, 1~3문장). keep이고 더 할 말이 없으면 빈 문자열" },
+          },
+          required: ["id", "verdict", "reply"],
+        },
+      },
+    },
+    required: ["checks"],
+  },
+};
+
+export interface ReplyCheck {
+  id: string;
+  verdict: "resolve" | "keep";
+  reply: string;
+}
+
+type Tool = typeof REVIEW_TOOL | typeof REPLY_TOOL;
+
 export class AnthropicError extends Error {
   constructor(public status: number, message: string) {
     super(message);
@@ -115,7 +150,7 @@ export class Claude {
 
   // 모델마다 강제 tool_choice({type:"tool"})를 지원하지 않는 경우가 있어,
   // 거절되면 이 모델은 auto 모드로 config에 기억하고 다시 호출한다(앱을 다시 켜도 유지).
-  private async callMessages(model: string, system: string, user: string, forced: boolean) {
+  private async callMessages(model: string, system: string, user: string, forced: boolean, tool: Tool) {
     const res = await fetch(`${API}/messages`, {
       method: "POST",
       headers: this.headers(),
@@ -124,10 +159,10 @@ export class Claude {
         max_tokens: 8192,
         system: forced
           ? system
-          : `${system}\n\n반드시 ${REVIEW_TOOL.name} 도구를 정확히 한 번 호출해서 결과를 제출하라. 도구 호출 외의 텍스트 답변은 하지 마라.`,
+          : `${system}\n\n반드시 ${tool.name} 도구를 정확히 한 번 호출해서 결과를 제출하라. 도구 호출 외의 텍스트 답변은 하지 마라.`,
         messages: [{ role: "user", content: user }],
-        tools: [REVIEW_TOOL],
-        tool_choice: forced ? { type: "tool", name: REVIEW_TOOL.name } : { type: "auto" },
+        tools: [tool],
+        tool_choice: forced ? { type: "tool", name: tool.name } : { type: "auto" },
       }),
     });
     await this.check(res);
@@ -138,23 +173,49 @@ export class Claude {
     };
   }
 
-  async review(model: string, system: string, user: string): Promise<ModelReview> {
+  /** One tool call; usage is recorded before parsing, since a response without a usable result is still billed. */
+  private async callTool(model: string, system: string, user: string, tool: Tool) {
     let json;
     const forced = !(await config.autoOnlyModels()).includes(model);
     try {
-      json = await this.callMessages(model, system, user, forced);
+      json = await this.callMessages(model, system, user, forced, tool);
     } catch (e) {
       if (forced && e instanceof AnthropicError && e.status === 400 && /tool_choice/.test(e.message)) {
         await config.addAutoOnlyModel(model);
-        json = await this.callMessages(model, system, user, false);
+        json = await this.callMessages(model, system, user, false, tool);
       } else {
         throw e;
       }
     }
-    // Recorded before parsing: a response without a usable review is still billed.
     const { input_tokens: inTok, output_tokens: outTok } = json.usage;
     const usage: Usage = { input: inTok, output: outTok, usd: estimateUsd(model, inTok, outTok) };
     await config.addUsage(usage);
+    return { json, usage };
+  }
+
+  /** Fact-checks human replies on agent threads (see reviewer.answerReplies). */
+  async checkReplies(model: string, system: string, user: string): Promise<{ checks: ReplyCheck[]; usage: Usage }> {
+    const { json, usage } = await this.callTool(model, system, user, REPLY_TOOL);
+    for (const c of json.content) {
+      if (c.type !== "tool_use") continue;
+      let input = c.input as { checks?: unknown } | string | undefined;
+      if (typeof input === "string") input = JSON.parse(input) as { checks?: unknown };
+      let checks = input?.checks;
+      if (typeof checks === "string") checks = JSON.parse(checks);
+      if (Array.isArray(checks)) {
+        return {
+          checks: checks
+            .filter((x): x is ReplyCheck => x && typeof x.id === "string" && (x.verdict === "resolve" || x.verdict === "keep"))
+            .map((x) => ({ id: x.id, verdict: x.verdict, reply: String(x.reply ?? "").trim() })),
+          usage,
+        };
+      }
+    }
+    throw new Error(`Claude 응답에 답글 확인 결과가 없습니다 (stop_reason=${json.stop_reason})`);
+  }
+
+  async review(model: string, system: string, user: string): Promise<ModelReview> {
+    const { json, usage } = await this.callTool(model, system, user, REVIEW_TOOL);
     const input = extractReview(json.content);
     if (!input) {
       const blocks = json.content

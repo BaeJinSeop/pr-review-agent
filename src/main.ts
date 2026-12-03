@@ -186,7 +186,7 @@ async function renderHistory() {
         <span class="badge ${h.status}">${label[h.status]}</span>
         <a href="#" data-href="${esc(h.url)}">${esc(h.repo)}#${h.number}</a>
         <span class="title">${esc(h.title)}</span>
-        <span class="meta">${h.mode === "incremental" ? "증분 · " : ""}코멘트 ${h.commentCount}${h.duplicateCount ? ` (중복 ${h.duplicateCount} 생략)` : ""}${h.resolvedCount ? ` · 수정 확인 ${h.resolvedCount}` : ""}${h.alreadyBy ? ` · ${esc(h.alreadyBy)}님이 먼저 리뷰` : ""}${h.usage ? ` · 토큰 ${fmtTokens(h.usage.input)}/${fmtTokens(h.usage.output)} · ${h.usage.usd === null ? "가격 미상" : `$${h.usage.usd.toFixed(3)}`}` : ""} · ${esc(h.sha.slice(0, 7))} · ${fmtTime(h.time)}</span>
+        <span class="meta">${h.replyCheck ? "답글 확인 · " : h.mode === "incremental" ? "증분 · " : ""}코멘트 ${h.commentCount}${h.duplicateCount ? ` (중복 ${h.duplicateCount} 생략)` : ""}${h.resolvedCount ? ` · ${h.replyCheck ? "resolve" : "수정 확인"} ${h.resolvedCount}` : ""}${h.alreadyBy ? ` · ${esc(h.alreadyBy)}님이 먼저 리뷰` : ""}${h.usage ? ` · 토큰 ${fmtTokens(h.usage.input)}/${fmtTokens(h.usage.output)} · ${h.usage.usd === null ? "가격 미상" : `$${h.usage.usd.toFixed(3)}`}` : ""} · ${esc(h.sha.slice(0, 7))} · ${fmtTime(h.time)}</span>
         <button class="ghost small" data-rereview="${i}" title="이 PR의 현재 커밋을 전체 리뷰" ${busy ? "disabled" : ""}>${busy ? "리뷰 중..." : "다시 리뷰"}</button>
       </summary>
       ${h.error ? `<pre class="err">${esc(h.error)}</pre>` : ""}
@@ -334,7 +334,7 @@ async function renderSettings() {
     </div>
     <label class="check"><input type="checkbox" id="dryrun" ${s.dryRun ? "checked" : ""} /> 드라이런: 리뷰만 생성하고 PR에 게시하지 않음 (이력에서 확인)</label>
     <label class="check"><input type="checkbox" id="skipexisting" ${s.skipExistingOnAdd ? "checked" : ""} /> 레포를 켤 때 이미 열려 있는 PR은 건너뛰고 새 커밋부터 리뷰</label>
-    <label class="check"><input type="checkbox" id="autoresolve" ${s.autoResolve ? "checked" : ""} /> 이전 지적이 수정된 게 확인되면 "수정 확인" 답글을 달고 스레드를 resolve (에이전트가 단 스레드만)</label>
+    <label class="check"><input type="checkbox" id="autoresolve" ${s.autoResolve ? "checked" : ""} /> 이전 지적이 수정된 게 확인되거나, 지적에 달린 사람 답글(반박·수정 안 함 결정)이 코드와 맞으면 답글을 달고 스레드를 resolve (에이전트가 단 스레드만. 답글이 코드와 다르면 근거를 달고 열어 둠)</label>
     <div class="grid2">
       <div class="field"><label>리뷰 제외 라벨 (쉼표로 구분)</label><input type="text" id="skiplabels" value="${esc(s.skipLabels)}" /></div>
       <div class="field"><label>리뷰 제외 작성자 (쉼표로 구분)</label><input type="text" id="skipauthors" value="${esc(s.skipAuthors)}" /></div>
